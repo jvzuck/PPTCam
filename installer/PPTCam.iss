@@ -31,11 +31,13 @@ Source: "..\pkg\PPTCam\PPTCam.exe";       DestDir: "{app}"; Flags: ignoreversion
 Source: "..\pkg\PPTCam\pptcapture.dll";   DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\pkg\PPTCam\softcam.dll";      DestDir: "{app}"; Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
 Source: "..\pkg\PPTCam\x86\softcam.dll";  DestDir: "{app}\x86"; Flags: ignoreversion regserver 32bit restartreplace uninsrestartdelete
+Source: "..\pkg\PPTCam\PPTCam guide.html"; DestDir: "{app}"; Flags: ignoreversion
 Source: "..\pkg\PPTCam\LICENSE.txt";      DestDir: "{app}"; Flags: ignoreversion
 Source: "..\pkg\PPTCam\licenses\*";       DestDir: "{app}\licenses"; Flags: ignoreversion
 
 [Icons]
 Name: "{autoprograms}\PPTCam"; Filename: "{app}\PPTCam.exe"
+Name: "{autoprograms}\PPTCam guide"; Filename: "{app}\PPTCam guide.html"
 
 [Run]
 Filename: "{app}\PPTCam.exe"; Description: "Open PPTCam"; Flags: nowait postinstall runasoriginaluser

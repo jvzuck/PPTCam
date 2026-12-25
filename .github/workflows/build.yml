@@ -143,6 +143,12 @@ jobs:
           Copy-Item softcam/dist/bin/Win32/softcam.dll  "$out/x86/softcam.dll"
           Copy-Item capture/pptcapture.dll              "$out/pptcapture.dll"
           Copy-Item README.md                           $out
+          # the user half of the README, as a page the installer can put in the Start menu
+          $md = (Get-Content README.md -Raw) -replace '(?m)^!\[.*$', '' -replace '(?s)\n## Building.*$', ''
+          $html = ($md | ConvertFrom-Markdown).Html
+          if ($html -notmatch 'Uninstall' -or $html -match 'PureBasic') { throw 'Guide conversion failed' }
+          $css = 'body{font:16px/1.6 "Segoe UI",sans-serif;max-width:44rem;margin:2rem auto;padding:0 1rem;color:#202124}blockquote{margin:1rem 0;padding:.1rem 1rem;background:#eef6f7;border-left:4px solid #0f7682}code{background:#f1f3f4;padding:0 .3em}a{color:#0f7682}'
+          "<!DOCTYPE html><html lang=`"en`"><head><meta charset=`"utf-8`"><title>PPTCam guide</title><style>$css</style></head><body>$html</body></html>" | Set-Content "$out/PPTCam guide.html" -Encoding utf8
           Copy-Item LICENSE                             "$out/LICENSE.txt"
           Copy-Item softcam/LICENSE                     "$out/licenses/softcam-LICENSE.txt"
           $hasExe = Test-Path release/PPTCam.exe

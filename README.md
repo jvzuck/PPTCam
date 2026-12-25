@@ -37,6 +37,15 @@ Cameo needs PowerPoint for Microsoft 365.
 
 Only one program can use a webcam at a time, and PowerPoint needs it. Choose PPTCam as the camera in Zoom or Teams, then start your slide show again. PPTCam warns you if it sees this happening.
 
+## Uninstall
+
+1. Close Zoom, Teams and anything else that might be using the camera.
+2. Open **Settings > Apps > Installed apps** (Windows 10: **Apps & features**), find **PPTCam** and choose **Uninstall**.
+
+This also removes the PPTCam camera from Zoom and Teams. If Windows asks you to restart, something was still using the camera, and the restart finishes the job.
+
+One small settings file stays behind in `%APPDATA%\PPTCam`. It's harmless, and you can delete that folder. If you reinstall without deleting it, tick **Start PPTCam with Windows** yourself in PPTCam's window.
+
 ## How it differs from SlideCam
 
 [SlideCam](https://github.com/jvzuck/SlideCam) puts slides over your webcam with see-through areas, works with Google Slides, and is driven by keys. PPTCam leaves all of that to PowerPoint. Both can be installed at the same time.
