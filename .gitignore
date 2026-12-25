@@ -1,0 +1,5 @@
+*.o
+capture/pptcapture.dll
+/softcam.dll
+/pptcapture.dll
+/PPTCam.exe

@@ -1,0 +1,185 @@
+name: Build PPTCam
+
+# Builds the two DLLs PPTCam needs:
+#   softcam.dll    - the virtual camera (Softcam, MIT, tshino/softcam), renamed "PPTCam" with its own CLSID
+#                    and its own shared-memory/mutex names, so it runs side by side with PPTCam and WindowCam
+#   pptcapture.dll - captures the slide show window (source in capture/)
+# If release/PPTCam.exe is in the repo, it also builds PPTCamSetup.exe and publishes a GitHub release.
+# Without it, the DLLs are uploaded as a build artifact so PPTCam.pb can be compiled.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+env:
+  SOFTCAM_COMMIT: 9f249cf8620a52f4f43a18fb91c8120aeeee5b3b
+
+permissions:
+  contents: write      # lets the build publish the release
+
+jobs:
+  capture:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - name: Build pptcapture.dll
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q g++-mingw-w64-x86-64
+          sh capture/build.sh
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pptcapture
+          path: capture/pptcapture.dll
+
+  build:
+    needs: capture
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: pptcapture
+          path: capture
+
+      - name: Get Softcam source (pinned commit)
+        shell: pwsh
+        run: |
+          git clone https://github.com/tshino/softcam.git softcam
+          git -C softcam checkout $env:SOFTCAM_COMMIT
+
+      - name: Rename camera to "PPTCam", give it its own ID and its own frame buffer
+        shell: pwsh
+        run: |
+          # camera name and CLSID {E4DCFE16-55D8-4222-B178-DF8C23CA3203} (must match #CAM_CLSID$ in PPTCam.pb)
+          $f = 'softcam/src/softcam/softcam.cpp'
+          $s = Get-Content $f -Raw
+          $s = $s.Replace('L"DirectShow Softcam"', 'L"PPTCam"')
+          $s = $s.Replace(
+            '0xaef3b972, 0x5fa5, 0x4647, 0x95, 0x71, 0x35, 0x8e, 0xb4, 0x72, 0xbc, 0x9e',
+            '0xe4dcfe16, 0x55d8, 0x4222, 0xb1, 0x78, 0xdf, 0x8c, 0x23, 0xca, 0x32, 0x03')
+          if (-not $s.Contains('L"PPTCam"')) { throw 'Camera name patch failed' }
+          if (-not $s.Contains('0xe4dcfe16, 0x55d8')) { throw 'CLSID patch failed' }
+          Set-Content $f $s -NoNewline
+
+          # Frames travel through a named shared memory + mutex. Upstream names them "DirectShow Softcam/...",
+          # so two Softcam-based cameras would share one frame buffer. Give PPTCam its own.
+          $f = 'softcam/src/softcamcore/FrameBuffer.cpp'
+          $s = Get-Content $f -Raw
+          $s = $s.Replace('"DirectShow Softcam/NamedMutex"', '"PPTCam/NamedMutex"')
+          $s = $s.Replace('"DirectShow Softcam/SharedMemory"', '"PPTCam/SharedMemory"')
+          if (-not $s.Contains('"PPTCam/NamedMutex"'))   { throw 'Mutex name patch failed' }
+          if (-not $s.Contains('"PPTCam/SharedMemory"')) { throw 'Shared memory name patch failed' }
+          Set-Content $f $s -NoNewline
+
+          # Link the C runtime statically so no Visual C++ redistributable is needed.
+          # (Upstream also links msvcrt.lib by name, which would mix both runtimes; drop it.)
+          Copy-Item driver/Directory.Build.targets softcam/Directory.Build.targets
+          $p = 'softcam/src/softcam/softcam.vcxproj'
+          $x = Get-Content $p -Raw
+          $x = $x.Replace('winmm.lib;msvcrt.lib;', 'winmm.lib;')
+          if ($x.Contains('msvcrt.lib;')) { throw 'msvcrt.lib patch failed' }
+          Set-Content $p $x -NoNewline
+
+      - uses: microsoft/setup-msbuild@v3
+
+      - name: Restore
+        run: nuget restore softcam/softcam.sln
+
+      - name: Build 64-bit
+        run: msbuild softcam/softcam.sln /m /t:softcam /p:Configuration=Release /p:Platform=x64
+
+      - name: Build 32-bit (for older 32-bit camera apps)
+        run: msbuild softcam/softcam.sln /m /t:softcam /p:Configuration=Release /p:Platform=Win32
+
+      - name: Verify DLLs (exports, no C++ runtime dependency, camera and buffer names)
+        shell: pwsh
+        run: |
+          $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
+          $dumpbin = & $vswhere -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
+          $e = 'capture/pptcapture.dll'
+          $exps = (& $dumpbin /nologo /exports $e) -join "`n"
+          $deps = (& $dumpbin /nologo /dependents $e) -join "`n"
+          Write-Host "== $e"; Write-Host $deps
+          if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$e depends on the VC++ runtime" }
+          foreach ($f in 'pcGrab','pcStop','pcMethod','pcReport','pcWebcamUsers') {
+            if ($exps -notmatch $f) { throw "$e is missing export $f" }
+          }
+          Write-Host "OK"
+
+          foreach ($dll in 'softcam/dist/bin/x64/softcam.dll', 'softcam/dist/bin/Win32/softcam.dll') {
+            Write-Host "== $dll"
+            $deps = (& $dumpbin /nologo /dependents $dll) -join "`n"
+            $exps = (& $dumpbin /nologo /exports $dll) -join "`n"
+            Write-Host $deps
+            if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$dll still depends on the VC++ runtime" }
+            foreach ($f in 'scCreateCamera','scDeleteCamera','scSendFrame','scIsConnected','DllRegisterServer') {
+              if ($exps -notmatch $f) { throw "$dll is missing export $f" }
+            }
+            $bytes = [IO.File]::ReadAllBytes($dll)
+            $wide  = [Text.Encoding]::Unicode.GetString($bytes)
+            $ascii = [Text.Encoding]::ASCII.GetString($bytes)
+            if (-not $wide.Contains('PPTCam')) { throw "$dll does not contain the PPTCam camera name" }
+            if (-not $ascii.Contains('PPTCam/SharedMemory')) { throw "$dll does not use the PPTCam frame buffer" }
+            if ($ascii.Contains('DirectShow Softcam/SharedMemory')) { throw "$dll still uses the shared Softcam frame buffer" }
+            Write-Host "OK"
+          }
+
+      - name: Package
+        id: pkg
+        shell: pwsh
+        run: |
+          $hasPb = Test-Path PPTCam.pb
+          $ver = 'dev'
+          if ($hasPb) {
+            $ver = (Select-String -Path PPTCam.pb -Pattern '#APP_VERSION\s*=\s*"([^"]+)"').Matches[0].Groups[1].Value
+            if (-not $ver) { throw 'Could not read #APP_VERSION from PPTCam.pb' }
+          }
+          $out = 'pkg/PPTCam'
+          New-Item -ItemType Directory -Force "$out/x86", "$out/licenses" | Out-Null
+          Copy-Item softcam/dist/bin/x64/softcam.dll    "$out/softcam.dll"
+          Copy-Item softcam/dist/bin/Win32/softcam.dll  "$out/x86/softcam.dll"
+          Copy-Item capture/pptcapture.dll              "$out/pptcapture.dll"
+          Copy-Item README.md                           $out
+          Copy-Item LICENSE                             "$out/LICENSE.txt"
+          Copy-Item softcam/LICENSE                     "$out/licenses/softcam-LICENSE.txt"
+          $hasExe = Test-Path release/PPTCam.exe
+          if ($hasExe) { Copy-Item release/PPTCam.exe $out }
+          Get-ChildItem -Recurse pkg | Format-Table FullName, Length
+          "version=$ver"   >> $env:GITHUB_OUTPUT
+          "hasexe=$hasExe" >> $env:GITHUB_OUTPUT
+          "haspb=$hasPb"   >> $env:GITHUB_OUTPUT
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PPTCam-${{ steps.pkg.outputs.version }}
+          path: pkg
+
+      - name: Build the installer
+        if: steps.pkg.outputs.hasexe == 'True' && steps.pkg.outputs.haspb == 'True'
+        shell: pwsh
+        run: |
+          $iscc = "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe"
+          if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
+          & $iscc "/DAppVer=${{ steps.pkg.outputs.version }}" installer/PPTCam.iss
+          if ($LASTEXITCODE -ne 0 -or -not (Test-Path PPTCamSetup.exe)) { throw 'Installer build failed' }
+
+      - name: Publish release v${{ steps.pkg.outputs.version }}
+        if: github.ref == 'refs/heads/main' && steps.pkg.outputs.haspb == 'True' && steps.pkg.outputs.hasexe == 'True'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $ver = '${{ steps.pkg.outputs.version }}'
+          $tag = "v$ver"
+          # rebuilding the same version replaces its release
+          gh release delete $tag --yes --cleanup-tag 2>$null
+          $global:LASTEXITCODE = 0
+          $notes = @"
+          **Download PPTCamSetup.exe** and run it, then choose **PPTCam** as your camera in Zoom, Teams or Meet.
+
+          Windows may say "Windows protected your PC" because the app isn't signed. Click **More info**, then **Run anyway**.
+          "@
+          gh release create $tag PPTCamSetup.exe --title "PPTCam $ver" --notes $notes --latest --target $env:GITHUB_SHA

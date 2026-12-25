@@ -1,0 +1,8 @@
+<Project>
+  <!-- Static C runtime for Release builds, so softcam.dll has no VC++ redistributable dependency. -->
+  <ItemDefinitionGroup Condition="'$(Configuration)'=='Release'">
+    <ClCompile>
+      <RuntimeLibrary>MultiThreaded</RuntimeLibrary>
+    </ClCompile>
+  </ItemDefinitionGroup>
+</Project>
