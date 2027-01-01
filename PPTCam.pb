@@ -8,12 +8,12 @@
 ;  PPTCam never opens the webcam: PowerPoint needs it for Cameo.
 ;
 ;  softcam.dll     the virtual camera (Softcam, MIT, github.com/tshino/softcam)
-;  pptcapture.dll  captures the slide show window (source in the capture folder)
-;  Both are built by this repo's Action.
+;                  Built by this repo's Action.
+;  PptCapture.pbi  captures the slide show window. It replaces pptcapture.dll, which was C++.
 ;
 ;  Compiler options:  x64, Windows subsystem, "Enable DPI aware" ON,
 ;                     thread-safe executable ON (always on in PB 6.10+).
-;  Put both DLLs next to PPTCam.exe (or next to this .pb in the IDE).
+;  Put softcam.dll next to PPTCam.exe (or next to this .pb in the IDE).
 ; =============================================================================
 
 EnableExplicit
@@ -27,12 +27,17 @@ CompilerIf #PB_Compiler_Thread = 0
 CompilerEndIf
 
 #APP_NAME    = "PPTCam"
-#APP_VERSION = "0.1"
+#APP_VERSION = "0.3.1"
+#TEST        = #False                    ; #False for the real program: hides the speed line, allows start with Windows
 #CAM_CLSID$  = "{E4DCFE16-55D8-4222-B178-DF8C23CA3203}"   ; must match build.yml
 
 #PC_PROCESS_QUERY_LIMITED_INFO = $1000
 #PC_DWMWA_CLOAKED = 14
 #PC_HALFTONE      = 4
+#PC_MOD_NOREPEAT  = $4000
+#PC_CTRL_ALT      = $300                 ; Ctrl + Alt, in the high byte of a key choice
+
+XIncludeFile "PptCapture.pbi"
 
 ; ---- COM (late-bound IDispatch) ------------------------------------------------
 #SC_DISP_METHOD = 1
@@ -58,6 +63,12 @@ Enumeration Gadgets
   #GPreview
   #GHead
   #GDetail
+  #GSpeed
+  #GNextLabel
+  #GNextKey
+  #GPrevLabel
+  #GPrevKey
+  #GKeyHint
   #GAutoStart
   #GNoteText
   #GNoteClose
@@ -88,10 +99,18 @@ EndEnumeration
 
 Enumeration #PB_Event_FirstCustomValue
   #EvRemote
+  #EvSlideKey
 EndEnumeration
 
 #CMD_SHOW = 1
 #CMD_QUIT = 2
+#CMD_NEXT = 3
+#CMD_PREV = 4
+
+#KEY_NEXT = 1                            ; hotkey ids
+#KEY_PREV = 2
+#DEFAULT_NEXT = $22                      ; Page Down and Page Up, what most clickers send
+#DEFAULT_PREV = $21
 
 #VIEW_CARD  = 0
 #VIEW_TITLE = 1
@@ -102,12 +121,6 @@ PrototypeC.i scCreateCameraProto(width.l, height.l, framerate.f)
 PrototypeC   scDeleteCameraProto(camera.i)
 PrototypeC   scSendFrameProto(camera.i, *bits)
 PrototypeC.l scIsConnectedProto(camera.i)               ; C++ bool -> low byte only
-
-PrototypeC.l pcGrabProto(hwnd.i, pane.i, scroll.i, aspect.d, w.l, h.l, *out, waitMs.l)
-PrototypeC   pcStopProto()
-PrototypeC.l pcMethodProto()
-PrototypeC   pcReportProto(*buffer, chars.l)
-PrototypeC.l pcWebcamUsersProto(*buffer, chars.l)
 
 Prototype.l  DwmGetWindowAttributeProto(hwnd.i, attr.l, *value, size.l)
 Prototype.l  QueryFullProcessImageNameProto(hProcess.i, flags.l, *buffer, *size)
@@ -171,8 +184,6 @@ Global scCreateCamera.scCreateCameraProto
 Global scDeleteCamera.scDeleteCameraProto
 Global scSendFrame.scSendFrameProto
 Global scIsConnected.scIsConnectedProto
-Global pcGrab.pcGrabProto, pcStop.pcStopProto, pcMethod.pcMethodProto
-Global pcReport.pcReportProto, pcWebcamUsers.pcWebcamUsersProto
 Global DwmGetAttr.DwmGetWindowAttributeProto
 Global QueryImageName.QueryFullProcessImageNameProto
 Global LastInputInfo.GetLastInputInfoProto
@@ -186,7 +197,7 @@ gIIDDispatch\d1 = $00020400
 gIIDDispatch\d4[0] = $C0
 gIIDDispatch\d4[7] = $46
 
-Global gSoftcamLib, gCaptureLib, gCam, gSoftcamPath$
+Global gSoftcamLib, gCam, gSoftcamPath$
 Global gOutW = 1280, gOutH = 720, gFps = 30
 Global gFrameSize = gOutW * gOutH * 3
 Global gStopFlag, gThread, gConnected
@@ -201,6 +212,11 @@ Global gView = #VIEW_CARD
 Global gWindowOpen                      ; the PPTCam window is on screen, so keep its preview moving
 Global gPrefsFile$, gFirstRun
 
+; slide keys: low byte = virtual key, high byte = MOD_ flags, 0 = none
+Global gNextKey = #DEFAULT_NEXT, gPrevKey = #DEFAULT_PREV, gKeysOn
+Global NewList gKeyNames.s()
+Global NewList gKeyCodes.l()
+
 ; the slide show (written by the main thread, read by the camera thread)
 Global gTarget.i                        ; the window the audience would see
 Global gPane.i, gScroll.i               ; only for a show that runs in a window
@@ -214,7 +230,13 @@ Global gFoundHwnd.i, gFoundWindowed
 Global gDeckKey$, gDeckFirst, gDeckMisses, gLastExport.q
 Global gShowSince.q, gWarned, gTick
 
+; speed, counted by the camera thread
+Global gSent, gNew, gCaptureSum.d, gCaptureMax.d
+Global gSpeed$
+
 Declare UpdateUi()
+Declare.s SpeedText()
+Declare ApplyKeys()
 Declare.s ClassOf(hwnd)
 
 ; =============================================================================
@@ -263,8 +285,6 @@ Procedure.s DllPath(file$)
 EndProcedure
 
 Procedure.i LoadDlls()
-  Protected path$
-
   gSoftcamPath$ = DllPath("softcam.dll")
   If gSoftcamPath$ = ""
     ProcedureReturn #False
@@ -277,21 +297,7 @@ Procedure.i LoadDlls()
     scIsConnected  = GetFunction(gSoftcamLib, "scIsConnected")
   EndIf
 
-  path$ = DllPath("pptcapture.dll")
-  If path$ = ""
-    ProcedureReturn #False
-  EndIf
-  gCaptureLib = OpenLibrary(#PB_Any, path$)
-  If gCaptureLib
-    pcGrab        = GetFunction(gCaptureLib, "pcGrab")
-    pcStop        = GetFunction(gCaptureLib, "pcStop")
-    pcMethod      = GetFunction(gCaptureLib, "pcMethod")
-    pcReport      = GetFunction(gCaptureLib, "pcReport")
-    pcWebcamUsers = GetFunction(gCaptureLib, "pcWebcamUsers")
-  EndIf
-
-  If scCreateCamera = 0 Or scDeleteCamera = 0 Or scSendFrame = 0 Or scIsConnected = 0 Or
-     pcGrab = 0 Or pcStop = 0 Or pcMethod = 0 Or pcReport = 0 Or pcWebcamUsers = 0
+  If scCreateCamera = 0 Or scDeleteCamera = 0 Or scSendFrame = 0 Or scIsConnected = 0
     MessageRequester(#APP_NAME, "One of PPTCam's files couldn't be loaded. Please run the installer again.", #PB_MessageRequester_Error)
     ProcedureReturn #False
   EndIf
@@ -508,6 +514,27 @@ Procedure.i PptState()
     Rel(view) : Rel(win)
   EndIf
   ProcedureReturn r
+EndProcedure
+
+; Next or previous step of the running show, whichever app is in front
+Procedure StepSlide(forward)
+  Protected win, view
+  If forward And PptState() = #PPT_SHOW_DONE
+    ProcedureReturn                        ; at the end already: one more press shouldn't close the show
+  EndIf
+  win = PptShowWindow()
+  If win
+    view = DispObj(win, "View")
+    If view
+      If forward
+        DispCall(view, "Next")
+      Else
+        DispCall(view, "Previous")
+      EndIf
+      Rel(view)
+    EndIf
+    Rel(win)
+  EndIf
 EndProcedure
 
 ; Does the running show have a Cameo on any slide? PowerPoint names them "Camera 1", "Camera 8" and so on.
@@ -744,6 +771,11 @@ Procedure CameraThread(*unused)
     If cur And done = #False And IsIconic_(cur) = 0
       r = pcGrab(cur, gPane, gScroll, gAspect, gOutW, gOutH, *live, 20)
       ; a show opens black for a moment: keep the first slide's picture up until there's something to see
+      If r > 0
+        gNew + 1
+        gCaptureSum + pcRenderMs
+        If pcRenderMs > gCaptureMax : gCaptureMax = pcRenderMs : EndIf
+      EndIf
       If r = 1 Or (r = 2 And ElapsedMilliseconds() - since > 1500)
         haveLive = #True
       EndIf
@@ -761,6 +793,7 @@ Procedure CameraThread(*unused)
     gView = view
     last = ElapsedMilliseconds()
     scSendFrame(gCam, *gFrame)             ; only this thread changes *gFrame
+    gSent + 1
     If watching = #False
       Delay(200)
     EndIf
@@ -875,17 +908,12 @@ EndProcedure
 
 ; "Zoom" and so on, if something other than PowerPoint has the webcam
 Procedure.s WebcamUser()
-  Protected *buf = AllocateMemory(1024), r$
-  If pcWebcamUsers(*buf, 500)
-    r$ = PeekS(*buf)
-  EndIf
-  FreeMemory(*buf)
-  ProcedureReturn r$
+  ProcedureReturn pcWebcamUsers()
 EndProcedure
 
 ; Runs four times a second on the main thread
 Procedure WatchPowerPoint()
-  Protected a.d, state, user$, area.RECT, x, y, w, h
+  Protected a.d, state, user$, fix$, area.RECT, x, y, w, h
   gTick + 1
   gFoundHwnd = 0 : gFoundWindowed = #False
   EnumWindows_(@EnumShowProc(), 0)
@@ -906,6 +934,9 @@ Procedure WatchPowerPoint()
     gScroll = LargestChildOfClass(gFoundHwnd, "NUIScrollbar")
   EndIf
   gTarget = gFoundHwnd
+  If Bool(gTarget <> 0) <> gKeysOn
+    ApplyKeys()                            ; the slide keys only belong to us during a show
+  EndIf
 
   If gTarget
     If gTick % 2 = 0
@@ -920,8 +951,13 @@ Procedure WatchPowerPoint()
       If user$ <> ""
         gWarned = #True                    ; once per show
         If ShowHasCameo()
+          If FindString(user$, "WindowCam", 1, #PB_String_NoCase) Or FindString(user$, "SlideCam", 1, #PB_String_NoCase)
+            fix$ = "Quit " + user$ + "."
+          Else
+            fix$ = "In " + user$ + ", choose PPTCam as the camera."
+          EndIf
           SetGadgetText(#GNoteText, user$ + " is using your webcam, so PowerPoint can't show you on your slides." + #LF$ + #LF$ +
-                                    "In " + user$ + ", choose PPTCam as the camera. Then end this slide show and start it again.")
+                                    fix$ + " Then end this slide show and start it again.")
           SystemParametersInfo_(#SPI_GETWORKAREA, 0, @area, 0)
           w = WindowWidth(#WinNote) : h = WindowHeight(#WinNote)
           x = Int(area\right / DesktopResolutionX()) - w - 20
@@ -968,7 +1004,22 @@ Procedure.i GetAutoStart()
   ProcedureReturn r
 EndProcedure
 
-; All we need to remember is whether PPTCam has run before
+; The saved slide keys. A key that was never saved gets its default, unless the other one already uses that.
+; A saved 0 means None was chosen.
+Procedure ReadKeys()
+  gNextKey = ReadPreferenceInteger("NextKey", -1)
+  gPrevKey = ReadPreferenceInteger("PreviousKey", -1)
+  If gNextKey < 0
+    gNextKey = #DEFAULT_NEXT
+    If gPrevKey = #DEFAULT_NEXT : gNextKey = 0 : EndIf
+  EndIf
+  If gPrevKey < 0
+    gPrevKey = #DEFAULT_PREV
+    If gNextKey = #DEFAULT_PREV : gPrevKey = 0 : EndIf
+  EndIf
+EndProcedure
+
+; Remembers the slide keys, and that PPTCam has run before
 Procedure LoadSettings()
   Protected dir$ = GetUserDirectory(#PB_Directory_ProgramData) + #APP_NAME + "\"
   If FileSize(dir$) <> -2
@@ -981,9 +1032,105 @@ Procedure LoadSettings()
       WritePreferenceString("Version", #APP_VERSION)
       ClosePreferences()
     EndIf
-    If #PB_Compiler_Debugger = 0           ; not while testing from the IDE
+    If #PB_Compiler_Debugger = 0 And #TEST = #False   ; not while testing from the IDE
       SetAutoStart(#True)
     EndIf
+  ElseIf OpenPreferences(gPrefsFile$)
+    ReadKeys()
+    ClosePreferences()
+  EndIf
+EndProcedure
+
+Procedure SaveKeys()
+  If CreatePreferences(gPrefsFile$)
+    WritePreferenceString("Version", #APP_VERSION)
+    WritePreferenceInteger("NextKey", gNextKey)
+    WritePreferenceInteger("PreviousKey", gPrevKey)
+    ClosePreferences()
+  EndIf
+EndProcedure
+
+; =============================================================================
+;  Slide keys
+; =============================================================================
+Procedure AddKeyChoice(name$, code)
+  AddElement(gKeyNames()) : gKeyNames() = name$
+  AddElement(gKeyCodes()) : gKeyCodes() = code
+EndProcedure
+
+Procedure BuildKeyList()
+  Protected i
+  AddKeyChoice("None", 0)
+  AddKeyChoice("Page Down", $22)
+  AddKeyChoice("Page Up", $21)
+  AddKeyChoice("Ctrl+Alt+Right", #PC_CTRL_ALT | $27)
+  AddKeyChoice("Ctrl+Alt+Left", #PC_CTRL_ALT | $25)
+  AddKeyChoice("Numpad +", $6B)
+  AddKeyChoice("Numpad -", $6D)
+  AddKeyChoice("Numpad *", $6A)
+  AddKeyChoice("Numpad /", $6F)
+  AddKeyChoice("Numpad .", $6E)
+  For i = 0 To 9
+    AddKeyChoice("Numpad " + Str(i), $60 + i)
+  Next
+  AddKeyChoice("Pause", $13)
+  AddKeyChoice("Scroll Lock", $91)
+  For i = 13 To 24
+    AddKeyChoice("F" + Str(i), $7C + i - 13)        ; for macro pads and Loupedeck
+  Next
+EndProcedure
+
+Procedure FillKeyCombo(gadget, code)
+  Protected idx, sel
+  ResetList(gKeyNames())
+  ForEach gKeyCodes()
+    NextElement(gKeyNames())
+    AddGadgetItem(gadget, -1, gKeyNames())
+    If gKeyCodes() = code : sel = idx : EndIf
+    idx + 1
+  Next
+  SetGadgetState(gadget, sel)
+EndProcedure
+
+Procedure.i KeyFromCombo(gadget)
+  Protected i = GetGadgetState(gadget)
+  If i >= 0 And SelectElement(gKeyCodes(), i)
+    ProcedureReturn gKeyCodes()
+  EndIf
+  ProcedureReturn 0
+EndProcedure
+
+Procedure.i ClaimKey(id, code)
+  If code = 0
+    ProcedureReturn #True
+  EndIf
+  ProcedureReturn Bool(RegisterHotKey_(WindowID(#WinMain), id, (code >> 8) | #PC_MOD_NOREPEAT, code & $FF) <> 0)
+EndProcedure
+
+Procedure ReleaseKeys()
+  UnregisterHotKey_(WindowID(#WinMain), #KEY_NEXT)
+  UnregisterHotKey_(WindowID(#WinMain), #KEY_PREV)
+EndProcedure
+
+; Claims the keys to see whether they're free, and keeps them only while a show is running
+Procedure ApplyKeys()
+  Protected nextOk, prevOk, hint$
+  ReleaseKeys()
+  nextOk = ClaimKey(#KEY_NEXT, gNextKey)
+  prevOk = ClaimKey(#KEY_PREV, gPrevKey)
+  If gNextKey And gNextKey = gPrevKey
+    hint$ = "Choose two different keys."
+  ElseIf nextOk = #False
+    hint$ = "Another program is using the Next key. Choose a different one."
+  ElseIf prevOk = #False
+    hint$ = "Another program is using the Previous key. Choose a different one."
+  Else
+    hint$ = "These keys work during a slide show, even when Zoom is in front. Choose None to turn one off."
+  EndIf
+  SetGadgetText(#GKeyHint, hint$)
+  gKeysOn = Bool(gTarget <> 0)
+  If gKeysOn = #False
+    ReleaseKeys()
   EndIf
 EndProcedure
 
@@ -1044,6 +1191,25 @@ Procedure SetTextIfNew(gadget, text$)      ; avoids flicker
   EndIf
 EndProcedure
 
+; How fast it's going, worked out about every 2 seconds. Only new pictures from PowerPoint are captured,
+; so a slide where nothing moves gives 0 new ones, which is right.
+Procedure.s SpeedText()
+  Static last.q, sent, new, sum.d
+  Protected now.q = ElapsedMilliseconds(), ms.q = now - last, news
+  If last = 0 Or ms >= 2000
+    If last
+      news = gNew - new
+      gSpeed$ = "Sent " + StrD((gSent - sent) * 1000.0 / ms, 1) + " a second, new from PowerPoint " + StrD(news * 1000.0 / ms, 1)
+      If news > 0
+        gSpeed$ + ", capture " + StrD((gCaptureSum - sum) / news, 1) + " ms (longest " + StrD(gCaptureMax, 1) + ")"
+      EndIf
+      If pcMethod() = 2 : gSpeed$ + ", backup method" : EndIf
+    EndIf
+    last = now : sent = gSent : new = gNew : sum = gCaptureSum
+  EndIf
+  ProcedureReturn gSpeed$
+EndProcedure
+
 Procedure UpdateUi()
   Static lastTip$, lastLive = -1
   Protected head$, detail$, live
@@ -1066,6 +1232,9 @@ Procedure UpdateUi()
   If gWindowOpen
     SetTextIfNew(#GHead, head$)
     SetTextIfNew(#GDetail, detail$)
+    If #TEST
+      SetTextIfNew(#GSpeed, SpeedText())
+    EndIf
   EndIf
   live = gConnected
   If live <> lastLive
@@ -1098,22 +1267,22 @@ EndProcedure
 
 ; For support: technical details only, nothing from the slides
 Procedure CopyDetails()
-  Protected *buf = AllocateMemory(1024), r$, wr.RECT
-  pcReport(*buf, 500)
+  Protected r$, wr.RECT
   r$ = #APP_NAME + " " + #APP_VERSION + #CRLF$ +
        "Screens: " + Str(ExamineDesktops()) + ", main " + Str(DesktopWidth(0)) + " x " + Str(DesktopHeight(0)) + #CRLF$ +
        "View: " + Str(gView) + ", meeting app connected: " + Str(gConnected) + ", method: " + Str(pcMethod()) + #CRLF$
   If gTarget And GetWindowRect_(gTarget, @wr)
     r$ + "Show: " + ClassOf(gTarget) + ", " + Str(wr\right - wr\left) + " x " + Str(wr\bottom - wr\top) + ", done: " + Str(gShowDone) + #CRLF$
   EndIf
-  r$ + PeekS(*buf) + #CRLF$ + "Webcam in use by: " + WebcamUser() + #CRLF$
-  FreeMemory(*buf)
+  r$ + pcReport() + #CRLF$ + SpeedText() + #CRLF$ + "Webcam in use by: " + WebcamUser() + #CRLF$
   SetClipboardText(r$)
 EndProcedure
 
 Procedure.i WinCallback(hwnd, msg, wParam, lParam)
   If gCmdMsg And msg = gCmdMsg
     PostEvent(#EvRemote, #WinMain, 0, 0, wParam)
+  ElseIf msg = #WM_HOTKEY
+    PostEvent(#EvSlideKey, #WinMain, 0, 0, wParam)
   EndIf
   ProcedureReturn #PB_ProcessPureBasicEvents
 EndProcedure
@@ -1124,6 +1293,7 @@ EndProcedure
 Define ev, quit, cmd$, cmdCode
 
 ; ---- One copy at a time:  PPTCam.exe --tray  starts without the window,  --quit  closes the running copy
+;      --next  and  --previous  move the slides (for Loupedeck and other launchers)
 gCmdMsg = RegisterWindowMessage_("PPTCam.Command.v1")
 cmd$ = LCase(ProgramParameter(0))
 Select cmd$
@@ -1131,17 +1301,24 @@ Select cmd$
     cmdCode = 0
   Case "--quit"
     cmdCode = #CMD_QUIT
+  Case "--next"
+    cmdCode = #CMD_NEXT
+  Case "--previous"
+    cmdCode = #CMD_PREV
   Default
     cmdCode = #CMD_SHOW
 EndSelect
 CreateMutex_(0, 0, "PPTCam.SingleInstance.v1")
 If GetLastError_() = 183          ; ERROR_ALREADY_EXISTS
-  If cmdCode
+  If #TEST And cmdCode = #CMD_SHOW
+    MessageRequester(#APP_NAME, "PPTCam is already running, so this test can't start." + #LF$ + #LF$ +
+                                "Right-click the PPTCam icon by the clock, choose Quit, and open this test again.", #PB_MessageRequester_Info)
+  ElseIf cmdCode
     PostMessage_(#HWND_BROADCAST, gCmdMsg, cmdCode, 0)
   EndIf
   End
 EndIf
-If cmdCode = #CMD_QUIT
+If cmdCode > #CMD_SHOW             ; nothing is running, so nothing to do
   End
 EndIf
 
@@ -1158,7 +1335,7 @@ InitPictures()
 MakeCard()
 MeasureFontScale()
 
-If OpenWindow(#WinMain, 0, 0, S(420), S(404), #APP_NAME + " " + #APP_VERSION,
+If OpenWindow(#WinMain, 0, 0, S(420), S(478 + 24 * #TEST), #APP_NAME + " " + #APP_VERSION,
               #PB_Window_SystemMenu | #PB_Window_MinimizeGadget | #PB_Window_ScreenCentered | #PB_Window_Invisible) = 0
   End
 EndIf
@@ -1169,7 +1346,21 @@ CreateImage(#ImgPreview, gPrevW, gPrevH, 24, RGB(28, 32, 40))
 ImageGadget(#GPreview, S(10), S(10), S(400), S(225), ImageID(#ImgPreview))
 TextGadget(#GHead, S(10), S(244), S(400), S(24), "")
 TextGadget(#GDetail, S(10), S(270), S(400), S(102), "")
-CheckBoxGadget(#GAutoStart, S(10), S(376), S(400), S(22), "Start PPTCam with Windows")
+TextGadget(#GNextLabel, S(10), S(380), S(72), S(20), "Next slide:")
+ComboBoxGadget(#GNextKey, S(82), S(376), S(120), S(24))
+TextGadget(#GPrevLabel, S(214), S(380), S(66), S(20), "Previous:")
+ComboBoxGadget(#GPrevKey, S(280), S(376), S(130), S(24))
+TextGadget(#GKeyHint, S(10), S(406), S(400), S(36), "")
+BuildKeyList()
+FillKeyCombo(#GNextKey, gNextKey)
+FillKeyCombo(#GPrevKey, gPrevKey)
+CheckBoxGadget(#GAutoStart, S(10), S(448), S(400), S(22), "Start PPTCam with Windows")
+TextGadget(#GSpeed, S(10), S(474), S(400), S(20), "")
+If #TEST
+  DisableGadget(#GAutoStart, #True)        ; it would start the test instead of the real PPTCam
+Else
+  HideGadget(#GSpeed, #True)
+EndIf
 If LoadFont(#FontHead, "Segoe UI", 11, #PB_Font_Bold)
   SetGadgetFont(#GHead, FontID(#FontHead))
 EndIf
@@ -1203,6 +1394,7 @@ gThread = CreateThread(@CameraThread(), 0)
 If cmdCode = #CMD_SHOW Or gFirstRun
   ShowMain()
 EndIf
+ApplyKeys()
 WatchPowerPoint()
 AddWindowTimer(#WinMain, #TimerPreview, 150)
 AddWindowTimer(#WinMain, #TimerDetect, 250)
@@ -1215,6 +1407,13 @@ Repeat
       Select EventGadget()
         Case #GAutoStart
           SetAutoStart(GetGadgetState(#GAutoStart))
+        Case #GNextKey, #GPrevKey
+          If EventType() = #PB_EventType_Change
+            gNextKey = KeyFromCombo(#GNextKey)
+            gPrevKey = KeyFromCombo(#GPrevKey)
+            ApplyKeys()
+            SaveKeys()
+          EndIf
         Case #GNoteClose
           HideWindow(#WinNote, #True)
       EndSelect
@@ -1227,10 +1426,15 @@ Repeat
           WatchPowerPoint()
       EndSelect
 
+    Case #EvSlideKey
+      StepSlide(Bool(EventData() = #KEY_NEXT))
+
     Case #EvRemote
       Select EventData()
         Case #CMD_SHOW : ShowMain()
         Case #CMD_QUIT : quit = #True
+        Case #CMD_NEXT : StepSlide(#True)
+        Case #CMD_PREV : StepSlide(#False)
       EndSelect
 
     Case #PB_Event_MinimizeWindow
@@ -1262,6 +1466,7 @@ Repeat
   EndSelect
 Until quit
 
+ReleaseKeys()
 gStopFlag = #True
 If IsThread(gThread)
   If WaitThread(gThread, 3000) = 0
@@ -1278,9 +1483,10 @@ DataSection
   TrayPngEnd:
 EndDataSection
 
-; IDE Options = PureBasic 6.20 (Windows - x64)
+; IDE Options = PureBasic 6.41 (Windows - x64)
+; Folding = ----------
 ; EnableThread
 ; EnableXP
 ; DPIAware
 ; UseIcon = PPTCam.ico
-; Executable = PPTCam.exe
+; Executable = ..\Executables\PPTCam.exe

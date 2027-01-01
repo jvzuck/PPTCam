@@ -25,7 +25,13 @@ That's all there is. PPTCam runs quietly from its icon by the clock.
 - **With your notes:** start the show with **Alt+F5**, then make the Presenter View window smaller and put Zoom beside it.
 - **Without notes:** in PowerPoint, choose **Slide Show > Set Up Slide Show > Browsed by an individual (window)**. The show runs in an ordinary window. Make it as large as you comfortably can, because a small window looks softer to your audience.
 
-Other windows can cover the slides and people will still see them, but don't minimize the slide show. Keys and clickers go to whichever window you clicked last, so after using Zoom, click the title bar of your PowerPoint window before you move on.
+Other windows can cover the slides and people will still see them, but don't minimize the slide show. Keys and clickers go to whichever window you clicked last, so after using Zoom, click the title bar of your PowerPoint window before you move on, or use the slide keys below.
+
+### Changing slides while Zoom is in front
+
+During a slide show, **Page Down** and **Page Up** move your slides whichever app you're using. Most clickers send these keys, so they work too. The keys go back to normal when the show ends.
+
+Until then, they won't scroll other programs, such as the Zoom chat. To use different keys, open PPTCam's window and choose them under **Next slide** and **Previous**. On a laptop, try **Ctrl+Alt+Right** and **Ctrl+Alt+Left**. Choose **None** to turn a key off.
 
 ### Putting yourself on a slide
 
@@ -48,17 +54,17 @@ One small settings file stays behind in `%APPDATA%\PPTCam`. It's harmless, and y
 
 ## How it differs from SlideCam
 
-[SlideCam](https://github.com/jvzuck/SlideCam) puts slides over your webcam with see-through areas, works with Google Slides, and is driven by keys. PPTCam leaves all of that to PowerPoint. Both can be installed at the same time.
+[SlideCam](https://github.com/jvzuck/SlideCam) puts slides over your webcam with see-through areas, works with Google Slides, and switches views with keys. PPTCam leaves all of that to PowerPoint. Both can be installed at the same time.
 
 ## Building
 
-The GitHub Action builds `softcam.dll` (the camera, renamed "PPTCam" with its own ID and frame buffer) and `pptcapture.dll` (source in `capture`).
+The GitHub Action builds `softcam.dll` (the camera, renamed "PPTCam" with its own ID and frame buffer). The code that captures the slide show is in `PptCapture.pbi`, which is compiled into PPTCam.
 
-1. Push the repo. The Action uploads the DLLs as a build artifact.
-2. Put `softcam.dll` and `pptcapture.dll` next to `PPTCam.pb`, and compile it with PureBasic 6.x (x64, thread-safe, DPI aware).
+1. Push the repo. The Action uploads `softcam.dll` as a build artifact.
+2. Put the 64-bit `softcam.dll` next to `PPTCam.pb`, and compile it with PureBasic 6.x (x64, thread-safe, DPI aware).
 3. Commit the result as `release/PPTCam.exe` and push. The Action builds the installer and publishes a release. The version comes from `#APP_VERSION` in `PPTCam.pb`.
 
-`PPTCam.exe --tray` starts without opening the window. `PPTCam.exe --quit` closes the running copy.
+`PPTCam.exe --tray` starts without opening the window. `PPTCam.exe --quit` closes the running copy. `PPTCam.exe --next` and `PPTCam.exe --previous` move the slides, for Loupedeck buttons and similar.
 
 ## License
 

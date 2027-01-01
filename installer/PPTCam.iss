@@ -26,9 +26,12 @@ WizardStyle=modern
 Compression=lzma2
 SolidCompression=yes
 
+; 0.1 had its own capture DLL. It's part of PPTCam.exe now.
+[InstallDelete]
+Type: files; Name: "{app}\pptcapture.dll"
+
 [Files]
 Source: "..\pkg\PPTCam\PPTCam.exe";       DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
-Source: "..\pkg\PPTCam\pptcapture.dll";   DestDir: "{app}"; Flags: ignoreversion restartreplace uninsrestartdelete
 Source: "..\pkg\PPTCam\softcam.dll";      DestDir: "{app}"; Flags: ignoreversion regserver 64bit restartreplace uninsrestartdelete
 Source: "..\pkg\PPTCam\x86\softcam.dll";  DestDir: "{app}\x86"; Flags: ignoreversion regserver 32bit restartreplace uninsrestartdelete
 Source: "..\pkg\PPTCam\PPTCam guide.html"; DestDir: "{app}"; Flags: ignoreversion

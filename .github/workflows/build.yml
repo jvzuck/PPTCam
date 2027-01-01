@@ -1,9 +1,8 @@
 name: Build PPTCam
 
-# Builds the two DLLs PPTCam needs:
+# Builds the DLL PPTCam needs, in 64-bit and 32-bit:
 #   softcam.dll    - the virtual camera (Softcam, MIT, tshino/softcam), renamed "PPTCam" with its own CLSID
 #                    and its own shared-memory/mutex names, so it runs side by side with PPTCam and WindowCam
-#   pptcapture.dll - captures the slide show window (source in capture/)
 # If release/PPTCam.exe is in the repo, it also builds PPTCamSetup.exe and publishes a GitHub release.
 # Without it, the DLLs are uploaded as a build artifact so PPTCam.pb can be compiled.
 
@@ -19,30 +18,10 @@ permissions:
   contents: write      # lets the build publish the release
 
 jobs:
-  capture:
-    runs-on: ubuntu-24.04
-    steps:
-      - uses: actions/checkout@v7
-      - name: Build pptcapture.dll
-        run: |
-          sudo apt-get update -q
-          sudo apt-get install -y -q g++-mingw-w64-x86-64
-          sh capture/build.sh
-      - uses: actions/upload-artifact@v4
-        with:
-          name: pptcapture
-          path: capture/pptcapture.dll
-
   build:
-    needs: capture
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v7
-
-      - uses: actions/download-artifact@v4
-        with:
-          name: pptcapture
-          path: capture
 
       - name: Get Softcam source (pinned commit)
         shell: pwsh
@@ -99,16 +78,6 @@ jobs:
         run: |
           $vswhere = "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe"
           $dumpbin = & $vswhere -latest -find 'VC\Tools\MSVC\**\bin\Hostx64\x64\dumpbin.exe' | Select-Object -First 1
-          $e = 'capture/pptcapture.dll'
-          $exps = (& $dumpbin /nologo /exports $e) -join "`n"
-          $deps = (& $dumpbin /nologo /dependents $e) -join "`n"
-          Write-Host "== $e"; Write-Host $deps
-          if ($deps -match '(?i)vcruntime|msvcp|ucrtbase|api-ms-win-crt') { throw "$e depends on the VC++ runtime" }
-          foreach ($f in 'pcGrab','pcStop','pcMethod','pcReport','pcWebcamUsers') {
-            if ($exps -notmatch $f) { throw "$e is missing export $f" }
-          }
-          Write-Host "OK"
-
           foreach ($dll in 'softcam/dist/bin/x64/softcam.dll', 'softcam/dist/bin/Win32/softcam.dll') {
             Write-Host "== $dll"
             $deps = (& $dumpbin /nologo /dependents $dll) -join "`n"
@@ -141,7 +110,6 @@ jobs:
           New-Item -ItemType Directory -Force "$out/x86", "$out/licenses" | Out-Null
           Copy-Item softcam/dist/bin/x64/softcam.dll    "$out/softcam.dll"
           Copy-Item softcam/dist/bin/Win32/softcam.dll  "$out/x86/softcam.dll"
-          Copy-Item capture/pptcapture.dll              "$out/pptcapture.dll"
           Copy-Item README.md                           $out
           # the user half of the README, as a page the installer can put in the Start menu
           $md = (Get-Content README.md -Raw) -replace '(?m)^!\[.*$', '' -replace '(?s)\n## Building.*$', ''
@@ -171,6 +139,12 @@ jobs:
           if (-not (Test-Path $iscc)) { choco install innosetup -y --no-progress }
           & $iscc "/DAppVer=${{ steps.pkg.outputs.version }}" installer/PPTCam.iss
           if ($LASTEXITCODE -ne 0 -or -not (Test-Path PPTCamSetup.exe)) { throw 'Installer build failed' }
+
+      - uses: actions/upload-artifact@v4
+        if: steps.pkg.outputs.hasexe == 'True' && steps.pkg.outputs.haspb == 'True'
+        with:
+          name: PPTCamSetup-${{ steps.pkg.outputs.version }}
+          path: PPTCamSetup.exe
 
       - name: Publish release v${{ steps.pkg.outputs.version }}
         if: github.ref == 'refs/heads/main' && steps.pkg.outputs.haspb == 'True' && steps.pkg.outputs.hasexe == 'True'
